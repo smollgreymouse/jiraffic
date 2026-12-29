@@ -1,0 +1,20 @@
+id = "jira"
+name = "jiraffic"
+version = "0.1.0"
+contract = "1.20"
+description = "Kanban board backed by a real Jira Server/DC board; one task carries N sessions"
+capabilities = ["server-write", "windows"]
+entry = "init.js"
+app = "app.js"
+
+[[stores]]
+name = "board"
+scope = "global"
+
+[[stores]]
+name = "prefs"
+scope = "global"
+
+[[stores]]
+name = "openBoardRequest"
+scope = "global"

@@ -1,0 +1,48 @@
+{
+  "name": "jiraffic",
+  "version": "0.1.0",
+  "description": "OpenCode plugin: a Teama-style kanban board backed by a real Jira (Server/DC) board; one board task carries N sessions.",
+  "keywords": [
+    "opencode-plugin",
+    "opencode",
+    "opencode-desktop",
+    "jira",
+    "kanban"
+  ],
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/smollgreymouse/jiraffic.git"
+  },
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./rpc": "./rpc/index.ts",
+    "./tui": "./tui/index.tsx",
+    "./gui-experimental": "./gui/plugin.toml"
+  },
+  "files": [
+    "src",
+    "rpc",
+    "tui",
+    "gui",
+    "scripts",
+    "tsconfig.json",
+    "README.md",
+    "PLAN.md"
+  ],
+  "scripts": {
+    "test": "bun test",
+    "test:gui": "bun scripts/gui-harness.mjs",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@opentui/core": "0.9.18",
+    "@opentui/solid": "0.9.18",
+    "solid-js": "1.9.17"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "typescript": "^5.9.0"
+  }
+}
