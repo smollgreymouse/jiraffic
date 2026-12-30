@@ -9,6 +9,7 @@ const EMPTY_DATA = () => ({
   conn: null,
   board: null,
   columns: [],
+  quickFilters: [],
   sprints: [],
   selected: null,
   issues: [],
@@ -52,7 +53,7 @@ module.exports = plugin.defineWindow((ctx) => {
   }
 
   const syncSignal = ctx.CreateSignal()
-  const dragSignal = ctx.CreateSignal()
+  const cardUiSignal = ctx.CreateSignal()
   const settingsSignal = ctx.CreateSignal()
   const taskSignal = ctx.CreateSignal()
   const pickerSignal = ctx.CreateSignal()
@@ -69,9 +70,9 @@ module.exports = plugin.defineWindow((ctx) => {
   let taskLoading = false
   let taskError = ""
 
-  // Drag-and-drop + running sessions.
-  let cardDrag = null
-  let dropColumnID = ""
+  // Cards expanded inline and the in-window card menu.
+  const expandedIssues = new Set()
+  let cardMenu = null
   const sessionsByID = new Map()
 
   // Settings drafts.
@@ -159,7 +160,15 @@ module.exports = plugin.defineWindow((ctx) => {
       }
       const issuesResult = await rpc("board.issues")
       if (issuesResult && issuesResult.error) {
-        setData({ ...EMPTY_DATA(), conn, board: boardGet.board, columns: boardLib.buildColumns(boardGet.columns), selected: boardGet.selected, error: String(issuesResult.error) })
+        setData({
+          ...EMPTY_DATA(),
+          conn,
+          board: boardGet.board,
+          columns: boardLib.buildColumns(boardGet.columns),
+          quickFilters: Array.isArray(boardGet.quickFilters) ? boardGet.quickFilters : [],
+          selected: boardGet.selected,
+          error: String(issuesResult.error),
+        })
         return
       }
       refreshSessions()
@@ -167,6 +176,7 @@ module.exports = plugin.defineWindow((ctx) => {
         conn,
         board: boardGet.board,
         columns: boardLib.buildColumns(boardGet.columns),
+        quickFilters: Array.isArray(boardGet.quickFilters) ? boardGet.quickFilters : [],
         sprints: Array.isArray(boardGet.sprints) ? boardGet.sprints : [],
         selected: issuesResult.selected,
         issues: Array.isArray(issuesResult.issues) ? issuesResult.issues : [],
@@ -300,7 +310,7 @@ module.exports = plugin.defineWindow((ctx) => {
   async function selectBoard(boardID) {
     closePicker()
     try {
-      await rpc("board.select", { boardID, sprintID: null, jql: null })
+      await rpc("board.select", { boardID, sprintID: null, jql: null, quickFilterIDs: [] })
       await sync()
     } catch (error) {
       Toast.Error("Board selection failed", jiraLib.sanitizeError(error))
@@ -334,6 +344,7 @@ module.exports = plugin.defineWindow((ctx) => {
         boardID: data.selected.boardID,
         sprintID: picked === "all" ? null : Number(picked),
         jql: data.selected.jql ?? null,
+        quickFilterIDs: data.selected.quickFilterIDs ?? [],
       })
       await sync()
     } catch (error) {
@@ -373,8 +384,31 @@ module.exports = plugin.defineWindow((ctx) => {
   async function applyJql() {
     if (!data.selected) return
     const jql = editors.jql.Text().trim()
-    await rpc("board.select", { boardID: data.selected.boardID, sprintID: data.selected.sprintID ?? null, jql: jql || null })
+    await rpc("board.select", {
+      boardID: data.selected.boardID,
+      sprintID: data.selected.sprintID ?? null,
+      jql: jql || null,
+      quickFilterIDs: data.selected.quickFilterIDs ?? [],
+    })
     await sync()
+  }
+
+  async function toggleQuickFilter(filterID) {
+    if (!data.selected) return
+    const current = Array.isArray(data.selected.quickFilterIDs) ? data.selected.quickFilterIDs.map(String) : []
+    const id = String(filterID)
+    const next = current.includes(id) ? current.filter((item) => item !== id) : [...current, id]
+    try {
+      await rpc("board.select", {
+        boardID: data.selected.boardID,
+        sprintID: data.selected.sprintID ?? null,
+        jql: data.selected.jql ?? null,
+        quickFilterIDs: next,
+      })
+      await sync()
+    } catch (error) {
+      Toast.Error("Quick filter failed", jiraLib.sanitizeError(error))
+    }
   }
 
   async function openTask(issue) {
@@ -421,7 +455,10 @@ module.exports = plugin.defineWindow((ctx) => {
   }
 
   async function reloadTask() {
-    if (!taskKey) return
+    if (!taskKey) {
+      await sync()
+      return
+    }
     try {
       taskData = await rpc("issue.get", { key: taskKey })
       taskError = ""
@@ -429,11 +466,16 @@ module.exports = plugin.defineWindow((ctx) => {
       taskError = jiraLib.sanitizeError(error)
     }
     taskSignal.Fire()
-    void sync()
+    await sync()
   }
 
   async function moveIssue(issueKey, column) {
     try {
+      const issue = data.issues.find((item) => item && item.key === issueKey)
+      const statusID = issue && issue.status && issue.status.id !== undefined ? String(issue.status.id) : ""
+      if (statusID && Array.isArray(column.statuses) && column.statuses.some((status) => String(status.id) === statusID)) {
+        return
+      }
       const result = await rpc("issue.transitions", { key: issueKey })
       const candidates = jiraLib.transitionsForColumn(result && result.transitions, column)
       if (candidates.length === 0) {
@@ -524,7 +566,13 @@ module.exports = plugin.defineWindow((ctx) => {
 
   async function linkSessionToTask(issue) {
     try {
-      const linked = new Set((taskData && taskData.sessions ? taskData.sessions : []).map((entry) => entry.sessionID))
+      refreshSessions()
+      const linked = new Set([
+        ...((data.sessionsByIssue && data.sessionsByIssue[issue.key]) || []).map((entry) => entry.sessionID),
+        ...(taskKey === issue.key && taskData && Array.isArray(taskData.sessions) ? taskData.sessions : []).map(
+          (entry) => entry.sessionID,
+        ),
+      ])
       const candidates = [...sessionsByID.values()].filter((session) => !linked.has(session.id))
       if (candidates.length === 0) {
         Toast.Info("Nothing to link", "No unlinked sessions are known to the app.")
@@ -658,6 +706,9 @@ module.exports = plugin.defineWindow((ctx) => {
   // ---------- Renderers ----------
 
   const COLUMN_WIDTH = 236
+  const COLUMN_GAP = 8
+  const COLUMN_PAD = 6
+  const CARD_MENU_WIDTH = 240
 
   const TONE_ACCENT = {
     neutral: "text-weaker",
@@ -666,6 +717,70 @@ module.exports = plugin.defineWindow((ctx) => {
   }
 
   const toneAccent = (tone) => TONE_ACCENT[tone] || "text-weaker"
+
+  function pointerPoint(event) {
+    if (!event || typeof event !== "object") return null
+    const x = typeof event.x === "number" && Number.isFinite(event.x) ? event.x : null
+    const y = typeof event.y === "number" && Number.isFinite(event.y) ? event.y : null
+    if (x === null || y === null) return null
+    return { x, y }
+  }
+
+  function toggleCardExpanded(issue) {
+    if (expandedIssues.has(issue.key)) expandedIssues.delete(issue.key)
+    else expandedIssues.add(issue.key)
+    cardUiSignal.Fire()
+  }
+
+  let cardDrag = null
+
+  function dragColumns() {
+    const columns = Array.isArray(data.columns) ? data.columns : []
+    const hasOrphans = filteredIssues().some((issue) => boardLib.issueColumnIndex(issue, columns) < 0)
+    return hasOrphans ? [...columns, { id: "orphans", name: "No column", tone: "neutral", statuses: [] }] : columns
+  }
+
+  function dragTargetIndex(drag, event) {
+    const columns = dragColumns()
+    if (!columns.length || typeof event.x !== "number" || !Number.isFinite(event.x)) return null
+    const relative = drag.fromIndex * (COLUMN_WIDTH + COLUMN_GAP) + COLUMN_PAD + event.x
+    const index = Math.floor(relative / (COLUMN_WIDTH + COLUMN_GAP))
+    return index >= 0 && index < columns.length ? index : null
+  }
+
+  function handleGripDrag(issue, event) {
+    if (!event || typeof event !== "object") return
+    if (event.phase === "down") {
+      let fromIndex = boardLib.issueColumnIndex(issue, data.columns)
+      if (fromIndex < 0) fromIndex = Array.isArray(data.columns) ? data.columns.length : 0
+      cardDrag = { issueKey: issue.key, fromIndex }
+      return
+    }
+    if (!cardDrag || cardDrag.issueKey !== issue.key) return
+    if (event.phase !== "up") {
+      if (event.phase === "move") cardDrag.targetIndex = dragTargetIndex(cardDrag, event)
+      return
+    }
+    const drag = cardDrag
+    cardDrag = null
+    if (event.cancelled) return
+    const targetIndex = dragTargetIndex(drag, event)
+    if (targetIndex === null || targetIndex === drag.fromIndex) return
+    const column = dragColumns()[targetIndex]
+    if (column) void moveIssue(issue.key, column)
+  }
+
+  function openCardMenu(issue, event) {
+    const point = pointerPoint(event)
+    cardMenu = { issueKey: issue.key, x: point ? point.x : null, y: point ? point.y : null }
+    cardUiSignal.Fire()
+  }
+
+  function closeCardMenu() {
+    if (!cardMenu) return
+    cardMenu = null
+    cardUiSignal.Fire()
+  }
 
   function buildToolbar(view) {
     const connLabel =
@@ -741,72 +856,193 @@ module.exports = plugin.defineWindow((ctx) => {
     )
   }
 
+  function buildQuickFilters(view) {
+    const selected = new Set(
+      data.selected && Array.isArray(data.selected.quickFilterIDs) ? data.selected.quickFilterIDs.map(String) : [],
+    )
+    return ui.row(
+      { key: "quick-filters", gap: 6, align: "center", wrap: true, w: "full", px: 8, py: 4, fill: "surface-1", border: "border-weak" },
+      [
+        ui.text("Filters:", { key: "filters-label", size: 11, color: "text-weak" }),
+        ...data.quickFilters.map((filter) => {
+          const active = selected.has(String(filter.id))
+          return ui.button({
+            key: `qf:${filter.id}`,
+            text: `${active ? "✓ " : ""}${filter.name}`,
+            size: "small",
+            variant: active ? "secondary" : "ghost",
+            onPress: view.Handler(() => void toggleQuickFilter(filter.id)),
+          })
+        }),
+      ],
+    )
+  }
+
+  function buildCardDetails(view, issue) {
+    const linked = (data.sessionsByIssue && data.sessionsByIssue[issue.key]) || []
+    const rows = []
+    if (linked.length === 0) {
+      rows.push(ui.text("No linked sessions yet", { key: "no-sessions", size: 10, color: "text-weaker" }))
+    }
+    for (const entry of linked) {
+      const session = sessionsByID.get(entry.sessionID)
+      const running = Boolean(session && session.running)
+      const title = (session && session.title) || entry.sessionID
+      const state = entry.missing ? "missing" : running ? "running" : entry.archived ? "archived" : "idle"
+      const meta = [session && session.directory, state].filter(Boolean).join(" · ")
+      rows.push(
+        ui.row(
+          {
+            key: `card-session-row:${issue.key}:${entry.sessionID}`,
+            gap: 6,
+            align: "center",
+            w: "full",
+            pad: 4,
+            fill: "surface-1",
+            hover: "surface-hover",
+            radius: 6,
+            onPress: view.Handler(() => openSessionTab(entry.sessionID)),
+            role: "button",
+            label: `Open session ${title}`,
+          },
+          [
+            ui.icon("circle", {
+              key: "dot",
+              size: 8,
+              color: entry.missing ? "status-warning" : running ? "status-success" : "text-weaker",
+            }),
+            ui.col({ key: "text", grow: 1, minW: 0, gap: 1 }, [
+              ui.text(title, { key: "title", size: 11, color: "text-strong" }),
+              meta ? ui.text(meta, { key: "meta", size: 10, color: "text-weaker" }) : ui.spacer({ key: "no-meta", w: 0 }),
+            ]),
+          ],
+        ),
+      )
+    }
+    rows.push(
+      ui.row({ key: "details-actions", gap: 4, wrap: true, w: "full" }, [
+        ui.button({
+          key: `card-new-session:${issue.key}`,
+          text: "New session",
+          icon: "plus",
+          size: "small",
+          variant: "secondary",
+          onPress: view.Handler(() => void createSessionForTask(issue)),
+        }),
+        ui.button({
+          key: `card-link-session:${issue.key}`,
+          text: "Link existing…",
+          icon: "link",
+          size: "small",
+          variant: "ghost",
+          onPress: view.Handler(() => void linkSessionToTask(issue)),
+        }),
+      ]),
+    )
+    return ui.col({ key: "card-details", gap: 4, w: "full", pt: 2 }, [ui.divider({ key: "divider" }), ...rows])
+  }
+
   function buildCard(view, issue, sessionCount) {
-    const dragging = Boolean(cardDrag && cardDrag.issueKey === issue.key)
+    const expanded = expandedIssues.has(issue.key)
     const linked = (data.sessionsByIssue && data.sessionsByIssue[issue.key]) || []
     const runningForCard = linked.filter((entry) => {
       const session = sessionsByID.get(entry.sessionID)
       return Boolean(session && session.running)
     }).length
     const accent = runningForCard > 0 ? "status-success" : "text-weaker"
-    return ui.row(
+    return ui.frame(
       {
-        key: `card:${issue.key}`,
-        gap: 0,
+        key: `card-frame:${issue.key}`,
         w: "full",
-        align: "stretch",
-        fill: dragging ? "surface-hover" : "surface-2",
-        border: dragging ? "accent" : "border-weak",
-        radius: 8,
-        hover: "surface-hover",
-        clip: true,
-        opacity: dragging ? 0.6 : 1,
-        onMouseDown: view.Handler(() => {
-          cardDrag = { issueKey: issue.key }
-          dragSignal.Fire()
-        }),
-        onMouseDrag: view.Handler(() => {
-          if (cardDrag && cardDrag.issueKey === issue.key) dragSignal.Fire()
-        }),
-        onMouseDragEnd: view.Handler(() => {
-          cardDrag = null
-          dropColumnID = ""
-          dragSignal.Fire()
-        }),
-        onDrop: view.Handler(() => {
-          // Dropping a card onto another card is a no-op in v1 (rank lives in Jira).
-          cardDrag = null
-          dropColumnID = ""
-          dragSignal.Fire()
-        }),
+        onContextMenu: view.Handler((event) => openCardMenu(issue, event)),
       },
       [
-        ui.col(
-          { key: "grip", w: 22, h: "full", shrink: false, fill: "surface-1", hover: "surface-hover", align: "center", justify: "center" },
-          [ui.icon("chevron-grabber-vertical", { key: "grip-icon", size: 12, color: "text-weaker" })],
-        ),
-        ui.col(
-          { key: "body", grow: 1, minW: 0, shrink: true, gap: 5, pad: 9, onPress: view.Handler(() => void openTask(issue)), role: "button", label: `Open ${issue.key}` },
+        ui.row(
+          {
+            key: `card:${issue.key}`,
+            gap: 0,
+            w: "full",
+            align: "stretch",
+            fill: "surface-2",
+            border: "border-weak",
+            radius: 8,
+            hover: "surface-hover",
+            clip: true,
+          },
           [
-            ui.text(`[${issue.key}] ${issue.summary || "(no summary)"}`, {
-              key: "title",
-              size: 12,
-              weight: "semibold",
-              color: "text-strong",
-              wrap: true,
-            }),
-            ui.row({ key: "labels", gap: 4, align: "center", wrap: true, w: "full" }, [
-              ui.text(issue.type || "", { key: "type", size: 10, color: "text-weaker" }),
-              issue.assignee ? ui.text(issue.assignee, { key: "assignee", size: 10, color: "text-weak" }) : ui.spacer({ key: "no-assignee", w: 0 }),
-              ui.text(boardLib.relativeTime(issue.updated), { key: "updated", size: 10, color: "text-weaker" }),
-            ]),
-            ui.row({ key: "meta", gap: 6, align: "center", w: "full" }, [
-              ui.icon("circle", { key: "dot", size: 8, color: accent }),
-              ui.text(
-                runningForCard > 0 ? `RUNNING ${runningForCard}/${sessionCount}` : `${sessionCount} session${sessionCount === 1 ? "" : "s"}`,
-                { key: "sessions", size: 10, color: runningForCard > 0 ? "status-success" : "text-weak" },
+            ui.col(
+              {
+                key: `card-grip:${issue.key}`,
+                w: 24,
+                h: "full",
+                shrink: false,
+                fill: "surface-1",
+                hover: "surface-hover",
+                align: "center",
+                justify: "center",
+                cursor: "grab",
+                role: "button",
+                label: `Drag ${issue.key}`,
+                help: "Drag to move between columns",
+                onDrag: view.Handler((event) => handleGripDrag(issue, event)),
+              },
+              [ui.icon("chevron-grabber-vertical", { key: "grip-icon", size: 12, color: "text-weaker" })],
+            ),
+            ui.col({ key: "body", grow: 1, minW: 0, shrink: true, gap: 5, pad: 9 }, [
+              ui.col(
+                {
+                  key: "main",
+                  gap: 5,
+                  w: "full",
+                  onPress: view.Handler(() => void openTask(issue)),
+                  role: "button",
+                  label: `Open ${issue.key}`,
+                },
+                [
+                  ui.row({ key: "head", gap: 4, align: "start", w: "full" }, [
+                    ui.text(`[${issue.key}] ${issue.summary || "(no summary)"}`, {
+                      key: "title",
+                      grow: 1,
+                      minW: 0,
+                      size: 12,
+                      weight: "semibold",
+                      color: "text-strong",
+                      wrap: true,
+                    }),
+                    ui.iconButton({
+                      key: `card-menu:${issue.key}`,
+                      icon: "outline-dots",
+                      label: `Actions for ${issue.key}`,
+                      size: "small",
+                      variant: "ghost",
+                      onPress: view.Handler(() => openCardMenu(issue)),
+                    }),
+                  ]),
+                  ui.row({ key: "labels", gap: 4, align: "center", wrap: true, w: "full" }, [
+                    ui.text(issue.type || "", { key: "type", size: 10, color: "text-weaker" }),
+                    issue.assignee ? ui.text(issue.assignee, { key: "assignee", size: 10, color: "text-weak" }) : ui.spacer({ key: "no-assignee", w: 0 }),
+                    ui.text(boardLib.relativeTime(issue.updated), { key: "updated", size: 10, color: "text-weaker" }),
+                  ]),
+                  ui.row({ key: "meta", gap: 6, align: "center", w: "full" }, [
+                    ui.icon("circle", { key: "dot", size: 8, color: accent }),
+                    ui.text(
+                      runningForCard > 0 ? `RUNNING ${runningForCard}/${sessionCount}` : `${sessionCount} session${sessionCount === 1 ? "" : "s"}`,
+                      { key: "sessions", size: 10, color: runningForCard > 0 ? "status-success" : "text-weak" },
+                    ),
+                    issue.priority ? ui.text(issue.priority, { key: "priority", size: 10, color: "text-weaker" }) : ui.spacer({ key: "no-priority", w: 0 }),
+                  ]),
+                ],
               ),
-              issue.priority ? ui.text(issue.priority, { key: "priority", size: 10, color: "text-weaker" }) : ui.spacer({ key: "no-priority", w: 0 }),
+              expanded ? buildCardDetails(view, issue) : ui.spacer({ key: "no-details", h: 0 }),
+              ui.button({
+                key: `card-expand:${issue.key}`,
+                text: expanded ? "Hide sessions" : `Show sessions (${sessionCount})`,
+                icon: expanded ? "chevron-down" : "chevron-right",
+                size: "small",
+                variant: "ghost",
+                w: "full",
+                onPress: view.Handler(() => toggleCardExpanded(issue)),
+              }),
             ]),
           ],
         ),
@@ -814,40 +1050,142 @@ module.exports = plugin.defineWindow((ctx) => {
     )
   }
 
+  function buildCardMenuOverlay(view) {
+    if (!cardMenu) return null
+    const issue = data.issues.find((item) => item && item.key === cardMenu.issueKey)
+    if (!issue) return null
+    const linked = (data.sessionsByIssue && data.sessionsByIssue[issue.key]) || []
+    const items = []
+    const addItem = (id, text, icon, onPress, variant = "ghost") => {
+      items.push(
+        ui.button({
+          key: `card-menu-item:${id}`,
+          text,
+          ...(icon ? { icon } : {}),
+          size: "small",
+          variant,
+          w: "full",
+          onPress: view.Handler(async () => {
+            closeCardMenu()
+            await onPress()
+          }),
+        }),
+      )
+    }
+    addItem("new-session", "New session", "plus", () => createSessionForTask(issue), "secondary")
+    addItem("open-task", "Open task details", "expand", () => openTask(issue))
+    addItem("open-browser", "Open in Jira", "arrow-up-right", () => openExternal(browseUrl(issue.key)))
+    items.push(ui.divider({ key: "sessions-divider" }))
+    items.push(
+      ui.text(`Sessions (${linked.length})`, {
+        key: "sessions-label",
+        size: 10,
+        weight: "semibold",
+        color: "text-weak",
+      }),
+    )
+    if (linked.length === 0) {
+      items.push(ui.text("No linked sessions", { key: "no-linked-sessions", size: 10, color: "text-weaker" }))
+    }
+    for (const entry of linked) {
+      const session = sessionsByID.get(entry.sessionID)
+      const running = Boolean(session && session.running)
+      const title = (session && session.title) || entry.sessionID
+      const state = entry.missing ? "missing" : running ? "running" : entry.archived ? "archived" : "idle"
+      items.push(
+        ui.row({ key: `card-menu-session-row:${entry.sessionID}`, gap: 4, align: "center", w: "full" }, [
+          ui.icon("circle", {
+            key: "dot",
+            size: 8,
+            color: entry.missing ? "status-warning" : running ? "status-success" : "text-weaker",
+          }),
+          ui.button({
+            key: `card-menu-session:${entry.sessionID}`,
+            text: `${title}${state === "idle" ? "" : ` (${state})`}`,
+            size: "small",
+            variant: "ghost",
+            grow: 1,
+            onPress: view.Handler(() => {
+              closeCardMenu()
+              openSessionTab(entry.sessionID)
+            }),
+          }),
+        ]),
+      )
+    }
+    addItem("link-session", "Link existing session…", "link", () => linkSessionToTask(issue))
+    const currentColumnIndex = boardLib.issueColumnIndex(issue, data.columns)
+    const otherColumns = (data.columns || []).filter((_, index) => index !== currentColumnIndex)
+    if (otherColumns.length > 0) {
+      items.push(ui.divider({ key: "move-divider" }))
+      items.push(ui.text("Move to", { key: "move-label", size: 10, weight: "semibold", color: "text-weak" }))
+      items.push(
+        ui.row(
+          { key: "move-columns", gap: 4, wrap: true, w: "full" },
+          otherColumns.map((column) =>
+            ui.button({
+              key: `card-menu-move:${column.id}`,
+              text: column.name,
+              size: "small",
+              variant: "outline",
+              onPress: view.Handler(() => {
+                closeCardMenu()
+                void moveIssue(issue.key, column)
+              }),
+            }),
+          ),
+        ),
+      )
+    }
+    const position = boardLib.menuPanelPosition(cardMenu, CARD_MENU_WIDTH)
+    return [
+      ui.box({
+        key: "card-menu-scrim",
+        pin: { top: 0, left: 0, right: 0, bottom: 0 },
+        fill: "#00000055",
+        role: "button",
+        label: "Close card menu",
+        onPress: view.Handler(() => closeCardMenu()),
+      }),
+      ui.col(
+        {
+          key: "card-menu-panel",
+          pin: position || { top: 56, right: 16 },
+          w: CARD_MENU_WIDTH,
+          pad: 8,
+          gap: 4,
+          fill: "surface-3",
+          border: "border-strong",
+          radius: 9,
+        },
+        [
+          ui.text(`[${issue.key}] ${issue.summary || ""}`, {
+            key: "title",
+            size: 11,
+            weight: "semibold",
+            color: "text-weak",
+            wrap: true,
+            pb: 2,
+          }),
+          ...items,
+        ],
+      ),
+    ]
+  }
+
   function buildColumn(view, column, issues, countsMap) {
-    const dragging = cardDrag !== null
-    const isDropTarget = dropColumnID === column.id
     const collapsed = issues.length === 0
     return ui.col(
       {
         key: `column:${column.id}`,
         w: COLUMN_WIDTH,
+        h: "full",
         shrink: false,
         gap: 6,
-        pad: 6,
-        fill: isDropTarget ? "accent-subtle" : "surface-1",
-        border: isDropTarget ? "accent" : "border-weak",
+        pad: COLUMN_PAD,
+        fill: "surface-1",
+        border: "border-weak",
         radius: 8,
-        onMouseOver: view.Handler(() => {
-          if (cardDrag && dropColumnID !== column.id) {
-            dropColumnID = column.id
-            dragSignal.Fire()
-          }
-        }),
-        onMouseDrop: view.Handler(() => {
-          const drag = cardDrag
-          cardDrag = null
-          dropColumnID = ""
-          dragSignal.Fire()
-          if (drag) void moveIssue(drag.issueKey, column)
-        }),
-        onDrop: view.Handler(() => {
-          const drag = cardDrag
-          cardDrag = null
-          dropColumnID = ""
-          dragSignal.Fire()
-          if (drag) void moveIssue(drag.issueKey, column)
-        }),
       },
       [
         ui.row({ key: "head", gap: 6, align: "center", w: "full", pad: 2 }, [
@@ -1000,9 +1338,12 @@ module.exports = plugin.defineWindow((ctx) => {
         ),
       ]
     }
+    const overlay = buildCardMenuOverlay(view)
     return ui.col({ key: "board-root", w: "full", h: "full", fill: "bg-base", gap: 0 }, [
       buildToolbar(view),
+      ...(Array.isArray(data.quickFilters) && data.quickFilters.length > 0 ? [buildQuickFilters(view)] : []),
       ...bodyChildren,
+      ...(overlay || []),
     ])
   }
 
@@ -1010,7 +1351,7 @@ module.exports = plugin.defineWindow((ctx) => {
     boardStore.Version()
     prefs.Version()
     syncSignal.Version()
-    dragSignal.Version()
+    cardUiSignal.Version()
     pickerSignal.Version()
     return buildBoard(view)
   }
@@ -1086,7 +1427,7 @@ module.exports = plugin.defineWindow((ctx) => {
           onPress: view.Handler(() => void reloadTask()),
         }),
       ]),
-      ui.col({ key: "content", grow: 1, gap: 10, pad: 12, scroll: true }, [
+      ui.col({ key: "content", w: "full", grow: 1, minH: 0, gap: 10, pad: 12, scrollY: true }, [
         taskLoading
           ? ui.text("Loading…", { key: "loading", size: 12, color: "text-weak" })
           : taskError

@@ -106,4 +106,26 @@ function relativeTime(iso) {
   return `${Math.round(days / 30)}mo`
 }
 
-module.exports = { CATEGORY_TONES, CUSTOM_TONES, buildColumns, columnTone, groupIssues, issueColumnIndex, issueCounts, relativeTime, slugify }
+/** Menu position for an in-window popup beside a captured pointer point. */
+function menuPanelPosition(anchor, width = 240, margin = 8) {
+  if (!anchor || typeof anchor !== "object") return null
+  if (typeof anchor.x !== "number" || !Number.isFinite(anchor.x)) return null
+  if (typeof anchor.y !== "number" || !Number.isFinite(anchor.y)) return null
+  return {
+    left: Math.max(margin, anchor.x - width + 24),
+    top: Math.max(margin, anchor.y + margin),
+  }
+}
+
+module.exports = {
+  CATEGORY_TONES,
+  CUSTOM_TONES,
+  buildColumns,
+  columnTone,
+  groupIssues,
+  issueColumnIndex,
+  issueCounts,
+  menuPanelPosition,
+  relativeTime,
+  slugify,
+}

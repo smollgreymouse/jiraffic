@@ -1,5 +1,5 @@
 import { test, expect } from "bun:test"
-import { buildColumns, columnTone, groupIssues, issueColumnIndex, issueCounts, relativeTime, slugify } from "./board.js"
+import { buildColumns, columnTone, groupIssues, issueColumnIndex, issueCounts, menuPanelPosition, relativeTime, slugify } from "./board.js"
 
 const COLUMNS = [
   { name: "Backlog", statuses: [{ id: "10001", name: "Backlog", categoryKey: "new" }] },
@@ -45,6 +45,12 @@ test("issueCounts maps counts and defaults to zero", () => {
   const counts = issueCounts(ISSUES, { "P-2": 3 })
   expect(counts.get("P-1")).toBe(0)
   expect(counts.get("P-2")).toBe(3)
+})
+
+test("menuPanelPosition clamps near the pointer point", () => {
+  expect(menuPanelPosition(null)).toBeNull()
+  expect(menuPanelPosition({ x: 100, y: 200 }, 240, 8)).toEqual({ left: 8, top: 208 })
+  expect(menuPanelPosition({ x: 600, y: 120 }, 240, 8)).toEqual({ left: 384, top: 128 })
 })
 
 test("slugify and relativeTime basics", () => {

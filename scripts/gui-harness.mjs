@@ -98,6 +98,8 @@ function rpcResponse(method) {
     }
   }
   if (method === "issue.transitions") return { transitions: [{ id: "11", name: "Start", to: { id: "3", name: "In Progress", categoryKey: "indeterminate" }, hasScreen: false }] }
+  if (method === "session.create") return { sessionID: "ses_new" }
+  if (method === "session.link") return { ok: true }
   return { ok: true }
 }
 
@@ -191,8 +193,25 @@ function walk(node, visit) {
 function findPress(node, key) {
   let found
   walk(node, (current) => {
-    if (!found && current && current.ui === "button" && current.args && current.args[0] && current.args[0].key === key) {
+    if (
+      !found &&
+      current &&
+      (current.ui === "button" || current.ui === "iconButton") &&
+      current.args &&
+      current.args[0] &&
+      current.args[0].key === key
+    ) {
       found = current.args[0].onPress
+    }
+  })
+  return found
+}
+
+function findNode(node, uiKind, key) {
+  let found = null
+  walk(node, (current) => {
+    if (!found && current && current.ui === uiKind && current.args && current.args[0] && current.args[0].key === key) {
+      found = current
     }
   })
   return found
@@ -268,19 +287,6 @@ record("task window actions", () => {
   })
 })
 
-record("board drag drop", () => {
-  const tree = captured.windows.board.render(fakeView)
-  let down
-  let drop
-  walk(tree, (node) => {
-    if (node && node.ui === "row" && node.args && node.args[0] && node.args[0].key === "card:X-1" && !down) down = node.args[0].onMouseDown
-    if (node && node.ui === "col" && node.args && node.args[0] && node.args[0].key === "column:dev" && !drop) drop = node.args[0].onMouseDrop
-  })
-  if (down) down()
-  if (drop) drop()
-  return new Promise((r) => setTimeout(r, 80)).then(() => captured.windows.board.render(fakeView))
-})
-
 record("settings edit + save flow", () => {
   captured.settings.jira.render(fakeView)
   const versionBefore = lastMemoVersion("jira-settings")
@@ -323,6 +329,91 @@ record("settings edit + save flow", () => {
 // Wait for everything above (async chains).
 await new Promise((resolve) => setTimeout(resolve, 400))
 
+record("board drag drop from grip", () => {
+  const tree = captured.windows.board.render(fakeView)
+  const grip = findNode(tree, "col", "card-grip:X-1")
+  if (!grip) throw new Error("card drag handle missing")
+  const props = grip.args[0]
+  if (typeof props.onDrag !== "function") throw new Error("card grip has no onDrag handler")
+  if ("onPress" in props) throw new Error("drag grip must not also be a press button")
+  if (props.w !== 24 || props.h !== "full") throw new Error("drag handle has no explicit size")
+  props.onDrag({ phase: "down", x: 12, y: 10, dx: 0, dy: 0 })
+  props.onDrag({ phase: "move", x: 300, y: 10, dx: 288, dy: 0 })
+  props.onDrag({ phase: "up", x: 300, y: 10, dx: 288, dy: 0, cancelled: false })
+  return new Promise((r) => setTimeout(r, 80)).then(() => {
+    const moved = rpcCalls.find((entry) => entry.method === "issue.transition" && entry.input && entry.input.key === "X-1")
+    if (!moved) throw new Error("drag from grip did not transition X-1")
+    return captured.windows.board.render(fakeView)
+  })
+})
+
+record("board drag same column is a no-op", () => {
+  return new Promise((r) => setTimeout(r, 150)).then(() => {
+    const tree = captured.windows.board.render(fakeView)
+    const grip = findNode(tree, "col", "card-grip:X-1")
+    const transitionsBefore = rpcCalls.filter((entry) => entry.method === "issue.transition").length
+    grip.args[0].onDrag({ phase: "down", x: 12, y: 10, dx: 0, dy: 0 })
+    grip.args[0].onDrag({ phase: "up", x: 40, y: 10, dx: 28, dy: 0, cancelled: false })
+    return new Promise((r2) => setTimeout(r2, 40)).then(() => {
+      const transitionsAfter = rpcCalls.filter((entry) => entry.method === "issue.transition").length
+      if (transitionsAfter !== transitionsBefore) throw new Error("same-column drag must not transition")
+    })
+  })
+})
+
+record("card expand + card menu actions", () => {
+  let tree = captured.windows.board.render(fakeView)
+  const expand = findNode(tree, "button", "card-expand:X-1")
+  if (!expand) throw new Error("card expand button missing")
+  const grip = findNode(tree, "col", "card-grip:X-1")
+  if (!grip) throw new Error("card drag handle missing")
+  if ("onPress" in grip.args[0]) throw new Error("drag handle must not also be the expand button")
+  expand.args[0].onPress()
+  tree = captured.windows.board.render(fakeView)
+  if (!findNode(tree, "button", "card-new-session:X-1")) throw new Error("expanded card actions missing")
+  if (!findNode(tree, "row", "card-session-row:X-1:ses_a")) throw new Error("expanded card session row missing")
+  findNode(tree, "button", "card-expand:X-1").args[0].onPress()
+  tree = captured.windows.board.render(fakeView)
+  if (findNode(tree, "button", "card-new-session:X-1")) throw new Error("card did not collapse")
+  const frame = findNode(tree, "frame", "card-frame:X-1")
+  if (!frame || typeof frame.args[0].onContextMenu !== "function") throw new Error("card context menu hook missing")
+  frame.args[0].onContextMenu({ x: 300, y: 180 })
+  tree = captured.windows.board.render(fakeView)
+  let positioned = findNode(tree, "col", "card-menu-panel")
+  if (!positioned) throw new Error("card menu panel missing after context menu")
+  if (positioned.args[0].pin.left !== 84 || positioned.args[0].pin.top !== 188) {
+    throw new Error("context menu pin mismatch: " + JSON.stringify(positioned.args[0].pin))
+  }
+  findNode(tree, "button", "card-menu-item:link-session").args[0].onPress()
+  tree = captured.windows.board.render(fakeView)
+  if (findNode(tree, "col", "card-menu-panel")) throw new Error("card menu did not close")
+  const menuButton = findNode(tree, "iconButton", "card-menu:X-1")
+  if (!menuButton) throw new Error("card menu button missing")
+  menuButton.args[0].onPress()
+  tree = captured.windows.board.render(fakeView)
+  const panel = findNode(tree, "col", "card-menu-panel")
+  if (!panel) throw new Error("card menu panel missing")
+  for (const key of [
+    "card-menu-item:new-session",
+    "card-menu-item:open-task",
+    "card-menu-item:open-browser",
+    "card-menu-item:link-session",
+    "card-menu-session:ses_a",
+    "card-menu-move:dev",
+  ]) {
+    const node = findNode(tree, "button", key) || findNode(tree, "row", key)
+    if (!node) throw new Error(`card menu item missing: ${key}`)
+  }
+  const newSession = findNode(tree, "button", "card-menu-item:new-session")
+  newSession.args[0].onPress()
+  return new Promise((r) => setTimeout(r, 60)).then(() => {
+    const call = rpcCalls.find((entry) => entry.method === "session.create")
+    if (!call) throw new Error("card menu New session did not call session.create")
+    if (call.input.issueKey !== "X-1") throw new Error("session.create issueKey mismatch: " + JSON.stringify(call.input))
+    return captured.windows.board.render(fakeView)
+  })
+})
+
 record("titlebar show()", () => {
   for (const item of captured.titlebar) {
     const view = item.show()
@@ -332,6 +423,9 @@ record("titlebar show()", () => {
 record("commands run()", () => {
   for (const command of captured.commands) if (typeof command.run === "function" && command.id === "open") command.run()
 })
+
+// Let the post-wait card tests settle.
+await new Promise((resolve) => setTimeout(resolve, 300))
 
 if (errors.length > 0) {
   console.error(`HARNESS FAILURES (${errors.length}):`)

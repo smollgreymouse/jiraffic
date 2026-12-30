@@ -1,6 +1,15 @@
 import { JiraRpc } from "../rpc/index.js"
 import { sanitizeError, siteIdFromUrl } from "./jira/auth.js"
-import { getBoard, getBoardIssues, getBoardSprints, boardColumns, columnsFromIssues, listBoards } from "./jira/agile.js"
+import {
+  getBoard,
+  getBoardIssues,
+  getBoardSprints,
+  getBoardViewConfig,
+  boardColumns,
+  columnsFromIssues,
+  listBoards,
+  type BoardViewConfig,
+} from "./jira/agile.js"
 import { doTransition, getIssue, getTransitions } from "./jira/issues.js"
 import type { BoardIssue } from "../rpc/index.js"
 import {
@@ -69,7 +78,7 @@ type PluginCtx = {
   }
 }
 
-type BoardSelection = { boardID: number; sprintID: number | null; jql: string | null }
+type BoardSelection = { boardID: number; sprintID: number | null; jql: string | null; quickFilterIDs: string[] }
 
 const SELECTION_KEY = "board"
 
@@ -145,13 +154,14 @@ const plugin = {
 
 
       "board.select": async (raw) => {
-        const input = raw as { boardID: number; sprintID?: number | null; jql?: string | null }
+        const input = raw as { boardID: number; sprintID?: number | null; jql?: string | null; quickFilterIDs?: unknown }
         const boardID = Number(input.boardID)
         if (!Number.isFinite(boardID) || boardID <= 0) throw new Error("boardID must be a positive number")
         const selection: BoardSelection = {
           boardID,
           sprintID: normalizeSprintID(input.sprintID),
           jql: normalizeJql(input.jql),
+          quickFilterIDs: normalizeQuickFilterIDs(input.quickFilterIDs),
         }
         await ctx.storage.set(SELECTION_KEY, selection)
         await emit({ what: "board" })
@@ -162,17 +172,18 @@ const plugin = {
         try {
           const client = await requireClient(ctx)
           const selection = await readSelection(ctx)
-          if (!selection) return { board: null, columns: [], sprints: [], selected: null }
+          if (!selection) return { board: null, columns: [], quickFilters: [], sprints: [], selected: null }
           const board = await getBoard(client, selection.boardID)
           let { columns } = await boardColumns(client, selection.boardID, [])
           if (columns.length === 0) {
             const fallback = await getBoardIssues(client, selection.boardID, { maxItems: 200 })
             columns = columnsFromIssues(fallback.issues)
           }
+          const viewConfig = await getBoardViewConfig(client, selection.boardID)
           const sprints = board.type === "scrum" ? await getBoardSprints(client, selection.boardID) : []
-          return { board, columns, sprints, selected: selection }
+          return { board, columns, quickFilters: viewConfig?.quickFilters ?? [], sprints, selected: selection }
         } catch (error) {
-          return { board: null, columns: [], sprints: [], selected: null, error: sanitizeError(error) }
+          return { board: null, columns: [], quickFilters: [], sprints: [], selected: null, error: sanitizeError(error) }
         }
       },
 
@@ -182,12 +193,12 @@ const plugin = {
           const selection = await readSelection(ctx)
           if (!selection) return { issues: [], counts: {}, sessionsByIssue: {}, selected: null }
           const site = siteIdFromUrl(client.profile.url)
-          // Default view = statuses mapped to the board's columns (drops backlog/off-board
-          // statuses that the board configuration itself does not show).
+          // Default view mirrors Jira's board: board columns, subquery, Done cutoff
+          // and the selected quick filters, so only issues Jira itself shows are fetched.
           const config = await boardColumns(client, selection.boardID, [])
-          const extra = statusFilterFor(config.columns)
+          const viewConfig = await getBoardViewConfig(client, selection.boardID)
           const result = await getBoardIssues(client, selection.boardID, {
-            jql: composedJql(selection, extra),
+            jql: boardViewJql(selection, config.columns, viewConfig),
             maxItems: 500,
           })
           const counts: Record<string, number> = {}
@@ -401,13 +412,10 @@ const plugin = {
           if (!selection) throw new Error("No Jira board is selected — pick one in the Jiraffic board window")
           const site = siteIdFromUrl(client.profile.url)
           const config = await boardColumns(client, selection.boardID, [])
-          const parts: string[] = []
-          const statusFilter = statusFilterFor(config.columns)
-          if (statusFilter) parts.push(statusFilter)
-          if (selection.sprintID) parts.push(`sprint = ${selection.sprintID}`)
-          for (const fragment of [selection.jql, typeof input.jql === "string" ? normalizeJql(input.jql) : null]) {
-            if (fragment) parts.push(parts.length > 0 ? `(${fragment})` : fragment)
-          }
+          const viewConfig = await getBoardViewConfig(client, selection.boardID)
+          const parts = boardJqlParts(selection, config.columns, viewConfig)
+          const extraJql = typeof input.jql === "string" ? normalizeJql(input.jql) : null
+          if (extraJql) parts.push(parts.length > 0 ? `(${extraJql})` : extraJql)
           const limit = Math.max(1, Math.min(200, Math.floor(Number(input.limit) || 50)))
           const result = await getBoardIssues(client, selection.boardID, {
             jql: parts.length > 0 ? parts.join(" AND ") : undefined,
@@ -594,7 +602,20 @@ function originOf(rawUrl: string): string {
 async function readSelection(ctx: PluginCtx): Promise<BoardSelection | null> {
   const raw = (await ctx.storage.get(SELECTION_KEY).catch(() => undefined)) as Partial<BoardSelection> | null
   if (!raw || typeof raw.boardID !== "number" || !Number.isFinite(raw.boardID)) return null
-  return { boardID: raw.boardID, sprintID: normalizeSprintID(raw.sprintID), jql: normalizeJql(raw.jql) }
+  return {
+    boardID: raw.boardID,
+    sprintID: normalizeSprintID(raw.sprintID),
+    jql: normalizeJql(raw.jql),
+    quickFilterIDs: normalizeQuickFilterIDs((raw as { quickFilterIDs?: unknown }).quickFilterIDs),
+  }
+}
+
+function normalizeQuickFilterIDs(value: unknown): string[] {
+  if (!Array.isArray(value)) return []
+  const ids = value
+    .map((item) => (typeof item === "string" || typeof item === "number" ? String(item).trim() : ""))
+    .filter(Boolean)
+  return [...new Set(ids)]
 }
 
 function normalizeSprintID(value: unknown): number | null {
@@ -608,18 +629,66 @@ function normalizeJql(value: unknown): string | null {
   return jql ? jql.slice(0, 1000) : null
 }
 
-function composedJql(selection: BoardSelection, extra?: string): string | undefined {
-  const parts: string[] = []
-  if (extra) parts.push(extra)
-  if (selection.sprintID) parts.push(`sprint = ${selection.sprintID}`)
-  if (selection.jql) parts.push(parts.length > 0 ? `(${selection.jql})` : selection.jql)
-  return parts.length > 0 ? parts.join(" AND ") : undefined
+/** Done statuses: done-category statuses plus every status of a done column. */
+function doneStatusIDs(columns: { statuses: { id: string; categoryKey?: string }[] }[]): Set<string> {
+  const ids = new Set<string>()
+  for (const column of columns) {
+    const statuses = column.statuses || []
+    const doneCount = statuses.filter((status) => status.categoryKey === "done").length
+    const doneColumn = statuses.length > 0 && doneCount * 2 >= statuses.length
+    for (const status of statuses) {
+      if (status.categoryKey === "done" || doneColumn) ids.add(String(status.id))
+    }
+  }
+  return ids
 }
 
-function statusFilterFor(columns: { statuses: { id: string }[] }[]): string | undefined {
-  const ids = columns
-    .flatMap((column) => column.statuses.map((status) => String(status.id)))
+/**
+ * JQL matching what Jira's own board shows: configured column statuses, board subquery,
+ * Done-column cutoff (old done issues hidden unless the board set "show all") and active
+ * quick filters. Falls back to active columns when the board view config is unavailable.
+ */
+function boardJqlParts(
+  selection: BoardSelection,
+  columns: { statuses: { id: string; categoryKey?: string }[] }[],
+  viewConfig: BoardViewConfig | null,
+): string[] {
+  const parts: string[] = []
+  const statuses = columns
+    .flatMap((column) => column.statuses || [])
+    .map((status) => String(status.id))
     .filter((id) => /^\d+$/.test(id))
-  if (ids.length === 0) return undefined
-  return `status in (${ids.join(",")})`
+  if (statuses.length > 0) parts.push(`status in (${[...new Set(statuses)].join(",")})`)
+  const doneIDs = [...doneStatusIDs(columns)].filter((id) => /^\d+$/.test(id))
+  if (doneIDs.length > 0) {
+    if (viewConfig?.oldDoneIssuesCutoff) {
+      parts.push(`(status not in (${doneIDs.join(",")}) OR updated >= ${viewConfig.oldDoneIssuesCutoff})`)
+    } else if (!viewConfig) {
+      // Without the Jira view config Done holds thousands of historical issues that
+      // would crowd out active ones under the item cap.
+      parts.push(`status not in (${doneIDs.join(",")})`)
+    }
+  }
+  for (const subquery of viewConfig?.subqueries ?? []) {
+    if (subquery.trim()) parts.push(`(${subquery.trim()})`)
+  }
+  if (viewConfig) {
+    const byID = new Map(viewConfig.quickFilters.map((filter) => [filter.id, filter]))
+    for (const id of selection.quickFilterIDs) {
+      const filter = byID.get(id)
+      if (filter?.query) parts.push(`(${filter.query})`)
+    }
+  }
+  if (selection.sprintID) parts.push(`sprint = ${selection.sprintID}`)
+  if (selection.jql) parts.push(parts.length > 0 ? `(${selection.jql})` : selection.jql)
+  return parts
+}
+
+function boardViewJql(
+  selection: BoardSelection,
+  columns: { statuses: { id: string; categoryKey?: string }[] }[],
+  viewConfig: BoardViewConfig | null,
+): string | undefined {
+  const parts = boardJqlParts(selection, columns, viewConfig)
+  return parts.length > 0 ? parts.join(" AND ") : undefined
 }

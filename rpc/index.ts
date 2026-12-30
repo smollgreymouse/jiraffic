@@ -12,6 +12,12 @@ export type BoardColumn = {
   statuses: { id: string; name: string; categoryKey?: string; categoryName?: string }[]
 }
 
+export type BoardQuickFilter = {
+  id: string
+  name: string
+  query: string
+}
+
 export type JiraComment = {
   author: string
   created: string
@@ -126,6 +132,7 @@ export const JiraRpc = {
           boardID: { type: "number" },
           sprintID: { type: ["number", "null"] },
           jql: { type: ["string", "null"] },
+          quickFilterIDs: { type: ["array", "null"], items: { type: ["string", "number"] } },
         },
       },
       output: { type: "object", additionalProperties: true, properties: { ok: { type: "boolean" } } },
@@ -139,6 +146,7 @@ export const JiraRpc = {
         properties: {
           board: { type: "object" },
           columns: { type: "array" },
+          quickFilters: { type: "array" },
           sprints: { type: "array" },
           selected: { type: "object" },
         },

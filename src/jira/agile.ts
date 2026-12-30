@@ -12,6 +12,53 @@ import {
 
 const AGILE = "/rest/agile/1.0"
 const API2 = "/rest/api/2"
+const GREENHOPPER = "/rest/greenhopper/1.0"
+
+export type BoardViewConfig = {
+  quickFilters: { id: string; name: string; query: string }[]
+  subqueries: string[]
+  oldDoneIssuesCutoff?: string
+}
+
+/**
+ * Board view settings owned by Jira Software (not exposed by the public Agile REST API):
+ * quick filters, the board subquery and the Done-column cutoff. Returns null when the
+ * instance does not expose the rapidview edit model.
+ */
+export async function getBoardViewConfig(client: JiraClient, boardID: number): Promise<BoardViewConfig | null> {
+  let raw: Record<string, unknown>
+  try {
+    raw = await client.request<Record<string, unknown>>("GET", `${GREENHOPPER}/rapidviewconfig/editmodel.json`, {
+      query: { rapidViewId: boardID },
+    })
+  } catch {
+    return null
+  }
+  if (!raw || typeof raw !== "object") return null
+  const quickConfig = (raw.quickFilterConfig ?? {}) as Record<string, unknown>
+  const quickItems = Array.isArray(quickConfig.quickFilters) ? quickConfig.quickFilters : []
+  const quickFilters = quickItems
+    .map((item) => {
+      const filter = (item ?? {}) as Record<string, unknown>
+      const id = filter.id !== undefined && filter.id !== null ? String(filter.id) : ""
+      const name = typeof filter.name === "string" ? filter.name.trim() : ""
+      const query = typeof filter.query === "string" ? filter.query.trim() : ""
+      return { id, name, query }
+    })
+    .filter((filter) => filter.id && filter.name && filter.query)
+  const subqueryConfig = (raw.subqueryConfig ?? {}) as Record<string, unknown>
+  const subqueryItems = Array.isArray(subqueryConfig.subqueries) ? subqueryConfig.subqueries : []
+  const subqueries = subqueryItems
+    .map((item) => {
+      const subquery = (item ?? {}) as Record<string, unknown>
+      return typeof subquery.query === "string" ? subquery.query.trim() : ""
+    })
+    .filter(Boolean)
+  const rawCutoff = raw.oldDoneIssuesCutoff
+  const oldDoneIssuesCutoff =
+    typeof rawCutoff === "string" && /^-\d+[hdwm]$/i.test(rawCutoff.trim()) ? rawCutoff.trim() : undefined
+  return { quickFilters, subqueries, ...(oldDoneIssuesCutoff ? { oldDoneIssuesCutoff } : {}) }
+}
 
 export async function myself(client: JiraClient): Promise<{ name?: string; emailAddress?: string }> {
   return client.request("GET", "/rest/api/2/myself")

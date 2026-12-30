@@ -23,7 +23,8 @@ export function DetailView(props: {
         }
       >
         {(detail) => (
-          <box flexDirection="column" gap={1}>
+          <scrollbox flexGrow={1} minHeight={0}>
+            <box flexDirection="column" gap={1}>
             <text fg={props.theme.base}>
               [{detail.issue.key}] {detail.issue.summary}
             </text>
@@ -33,7 +34,7 @@ export function DetailView(props: {
                 .join(" · ")}
             </text>
             <Show when={detail.issue.description}>
-              <text fg={props.theme.muted}>{String(detail.issue.description).slice(0, 1600)}</text>
+              <text fg={props.theme.muted}>{String(detail.issue.description)}</text>
             </Show>
             <Show when={(detail.issue.links ?? []).length > 0}>
               <text fg={props.theme.base}>links ({detail.issue.links?.length ?? 0})</text>
@@ -65,7 +66,8 @@ export function DetailView(props: {
               )}
             </For>
             <text fg={props.theme.muted}>esc back</text>
-          </box>
+            </box>
+          </scrollbox>
         )}
       </Show>
     </box>
