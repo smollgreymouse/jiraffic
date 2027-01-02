@@ -1,0 +1,29 @@
+name: Feature request
+description: Suggest an improvement to the board, tools or agent integration
+labels: [enhancement]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: What are you trying to do, and what gets in the way today?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: How would you like it to work? Mention whether it is a Desktop, TUI or agent-tools change.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+  - type: checkboxes
+    id: scope
+    attributes:
+      label: Scope
+      options:
+        - label: This is about Jira Server / Data Center (Atlassian Cloud is out of scope for v1)
+        - label: I searched existing issues for the same request

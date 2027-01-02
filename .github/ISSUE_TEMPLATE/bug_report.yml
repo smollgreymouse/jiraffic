@@ -1,0 +1,52 @@
+name: Bug report
+description: Something in jiraffic is broken or behaves unexpectedly
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting! Please redact credentials, tokens and auth-bearing URLs before posting.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you saw, and what you expected instead.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Open ...
+        2. Click ...
+        3. See ...
+    validations:
+      required: true
+  - type: input
+    id: opencode
+    attributes:
+      label: OpenCode version and surface
+      placeholder: e.g. v2.6.7-fork.2, Desktop (Rune) / TUI
+    validations:
+      required: true
+  - type: input
+    id: jira
+    attributes:
+      label: Jira type and auth mode
+      placeholder: e.g. Jira Server 9.12, PAT, SSL verify off
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: Relevant plugin / server / GUI harness output, with secrets redacted.
+      render: shell
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Checks
+      options:
+        - label: I searched existing issues for the same problem
+          required: true
