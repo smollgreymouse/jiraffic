@@ -1,0 +1,9 @@
+{
+  "schema": 1,
+  "extensions": {
+    "jiraffic": {
+      "transport": "http",
+      "url": "http://127.0.0.1:47921/mcp"
+    }
+  }
+}

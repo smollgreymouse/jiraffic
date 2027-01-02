@@ -1,3 +1,8 @@
+import { existsSync } from "node:fs"
+import { homedir } from "node:os"
+import { basename, join } from "node:path"
+import { fileURLToPath } from "node:url"
+import type { JiraClient } from "./jira/client.js"
 import { JiraRpc } from "../rpc/index.js"
 import { sanitizeError, siteIdFromUrl } from "./jira/auth.js"
 import {
@@ -8,8 +13,13 @@ import {
   boardColumns,
   columnsFromIssues,
   listBoards,
-  type BoardViewConfig,
 } from "./jira/agile.js"
+import {
+  boardJqlParts,
+  boardViewJql,
+  type BoardSelection,
+  type BoardViewConfig,
+} from "./jira/boardView.js"
 import { doTransition, getIssue, getTransitions } from "./jira/issues.js"
 import type { BoardIssue } from "../rpc/index.js"
 import {
@@ -27,6 +37,10 @@ import {
   type Storage,
 } from "./conn.js"
 import { addSession, isNotFound, jiraMetaFromMetadata, listSessions, removeSession, setJiraMetadata } from "./mapping.js"
+import { DEFAULT_MCP_PORT } from "./mcp/config.js"
+import { startMcpHttpServer } from "./mcp/http.js"
+import type { BoardMetadata, ProxyMetadata, SessionLite } from "./mcp/metadata.js"
+import { createProxyRuntime } from "./mcp/proxy.js"
 
 type SessionInfoLite = {
   id: string
@@ -62,6 +76,7 @@ type ToolSpec = {
 
 type PluginCtx = {
   options: { jira?: Record<string, unknown> }
+  location?: { directory?: string }
   storage: Storage
   session: SessionDomain
   rpc: {
@@ -76,15 +91,19 @@ type PluginCtx = {
   tool: {
     transform(render: (editor: { add(spec: ToolSpec): void }) => void): Promise<unknown>
   }
+  mcp?: {
+    transform(render: (editor: { set(name: string, config: Record<string, unknown>): void }) => void): Promise<unknown>
+    reload?(): Promise<unknown>
+  }
 }
-
-type BoardSelection = { boardID: number; sprintID: number | null; jql: string | null; quickFilterIDs: string[] }
 
 const SELECTION_KEY = "board"
 
 const plugin = {
   id: "jira",
   async setup(ctx: PluginCtx) {
+    let mcpEnv: Record<string, string> = {}
+    let mcpRegistered = false
     const registration = await ctx.rpc.register(JiraRpc, {
       "conn.get": async () => publicConn(await resolveProfile(ctx), await loadStatus(ctx)),
 
@@ -134,6 +153,7 @@ const plugin = {
         if (result.ok) {
           await saveConn(ctx, { ...candidate, savedAt: Date.now() })
           await saveStatus(ctx, { ok: true, checkedAt: Date.now() })
+          await refreshMcpEnv()
           await emit({ what: "conn" })
           return { ok: true, identity: result.identity }
         }
@@ -143,6 +163,7 @@ const plugin = {
 
       "conn.clear": async () => {
         await clearConn(ctx)
+        await refreshMcpEnv()
         await emit({ what: "conn" })
         return { ok: true }
       },
@@ -164,6 +185,7 @@ const plugin = {
           quickFilterIDs: normalizeQuickFilterIDs(input.quickFilterIDs),
         }
         await ctx.storage.set(SELECTION_KEY, selection)
+        await refreshMcpEnv()
         await emit({ what: "board" })
         return { ok: true, selected: selection }
       },
@@ -172,19 +194,33 @@ const plugin = {
         try {
           const client = await requireClient(ctx)
           const selection = await readSelection(ctx)
-          if (!selection) return { board: null, columns: [], quickFilters: [], sprints: [], selected: null }
-          const board = await getBoard(client, selection.boardID)
-          let { columns } = await boardColumns(client, selection.boardID, [])
-          if (columns.length === 0) {
-            const fallback = await getBoardIssues(client, selection.boardID, { maxItems: 200 })
-            columns = columnsFromIssues(fallback.issues)
-          }
-          const viewConfig = await getBoardViewConfig(client, selection.boardID)
-          const sprints = board.type === "scrum" ? await getBoardSprints(client, selection.boardID) : []
-          return { board, columns, quickFilters: viewConfig?.quickFilters ?? [], sprints, selected: selection }
+          if (!selection) return { board: null, columns: [], quickFilters: [], subqueries: [], sprints: [], selected: null }
+          return await boardMetadataFor(client, selection)
         } catch (error) {
-          return { board: null, columns: [], quickFilters: [], sprints: [], selected: null, error: sanitizeError(error) }
+          return { board: null, columns: [], quickFilters: [], subqueries: [], sprints: [], selected: null, error: sanitizeError(error) }
         }
+      },
+
+      "board.selection": async () => ({ selected: await readSelection(ctx) }),
+
+      "mapping.sessions": async (raw) => {
+        const input = raw as { key: string }
+        const profile = await resolveProfile(ctx)
+        if (!profile) return { sessions: [] }
+        const site = siteIdFromUrl(profile.url)
+        const entries = await listSessions(ctx, site, input.key)
+        return { sessions: entries.map(sessionLite) }
+      },
+
+      "mapping.counts": async (raw) => {
+        const input = raw as { keys?: unknown }
+        const keys = Array.isArray(input.keys) ? input.keys.filter((key): key is string => typeof key === "string") : []
+        const profile = await resolveProfile(ctx)
+        if (!profile) return { counts: {} }
+        const site = siteIdFromUrl(profile.url)
+        const counts: Record<string, number> = {}
+        for (const key of keys) counts[key] = (await listSessions(ctx, site, key)).length
+        return { counts }
       },
 
       "board.issues": async () => {
@@ -293,146 +329,10 @@ const plugin = {
       }
     })()
 
-    // Agent tools: let the agent read issues (full description + transitions),
-    // move issues through their workflow, list the board and manage sessions.
+    // Agent tools: Jira data tools (issue/board/transitions) are exposed through the MCP
+    // proxy (ctx.mcp.transform below); the plugin keeps the stateful session tools plain
+    // because they need ctx.storage and the session API.
     await ctx.tool.transform((editor) => {
-      editor.add({
-        name: "jira_issue_get",
-        description:
-          "Read a Jira issue: summary, FULL description, status, assignee, available workflow transitions, and the OpenCode sessions linked to it. Call this first to see the task text and which transitions exist before jira_issue_transition.",
-        input: {
-          type: "object",
-          properties: {
-            key: { type: "string", description: "Jira issue key, for example PROJ-123." },
-          },
-          required: ["key"],
-          additionalProperties: false,
-        },
-        execute: async (raw) => {
-          const input = raw as { key: string }
-          const client = await requireClient(ctx)
-          const site = siteIdFromUrl(client.profile.url)
-          const issue = await getIssue(client, input.key)
-          const transitions = await getTransitions(client, input.key)
-          const sessions = await listSessions(ctx, site, issue.key)
-          const comments = issue.comments ?? []
-          const links = issue.links ?? []
-          const browse = (key: string) => `${client.profile.url.replace(/\/+$/, "")}/browse/${key}`
-          const lines = [
-            `[${issue.key}] ${issue.summary}`,
-            `Status: ${issue.status.name}${issue.status.categoryKey ? ` (${issue.status.categoryKey})` : ""} · Type: ${issue.type || "-"} · Priority: ${issue.priority ?? "-"} · Assignee: ${issue.assignee ?? "-"} · Updated: ${issue.updated}`,
-            `URL: ${browse(issue.key)}`,
-            issue.labels.length > 0 ? `Labels: ${issue.labels.join(", ")}` : "",
-            "",
-            "Description:",
-            issue.description ?? "(empty)",
-            "",
-            links.length > 0 ? `Linked issues (${links.length}):` : "Linked issues: none",
-            ...links.map(
-              (link) =>
-                `- ${link.relation}: ${link.key}${link.summary ? ` — ${link.summary}` : ""}${link.status ? ` [${link.status}]` : ""} (${browse(link.key)})`,
-            ),
-            "",
-            comments.length > 0 ? `Comments (${comments.length}):` : "Comments: none",
-            ...comments.map((comment) => `- ${comment.author} (${comment.created}): ${comment.body}`),
-            "",
-            transitions.length > 0 ? "Available transitions:" : "Available transitions: none",
-            ...transitions.map(
-              (transition) =>
-                `- ${transition.id}: ${transition.name} → ${transition.to.name}${transition.hasScreen ? " (requires form fields — cannot be applied via API)" : ""}`,
-            ),
-            "",
-            `Linked sessions (${sessions.length}):`,
-            ...(sessions.length > 0
-              ? sessions.map((entry) => `- ${entry.sessionID} ${entry.title ?? ""}${entry.directory ? ` [${entry.directory}]` : ""}${entry.archived ? " (archived)" : ""}`)
-              : ["- none"]),
-          ]
-          return { content: lines.filter((line, index, all) => !(line === "" && all[index - 1] === "")).join("\n") }
-        },
-      })
-
-      editor.add({
-        name: "jira_issue_transition",
-        description:
-          "Move a Jira issue through a workflow transition. Provide transitionId from jira_issue_get or the target status name. Transitions that require form fields (hasScreen) are refused with an explanation — those must be done in the Jira UI.",
-        input: {
-          type: "object",
-          properties: {
-            key: { type: "string", description: "Jira issue key, for example PROJ-123." },
-            transitionId: { type: "string", description: "Transition id from jira_issue_get, e.g. \"31\"." },
-            status: { type: "string", description: "Target status name instead of an id (e.g. \"In Progress\")." },
-          },
-          required: ["key"],
-          additionalProperties: false,
-        },
-        execute: async (raw) => {
-          const input = raw as { key: string; transitionId?: string; status?: string }
-          const client = await requireClient(ctx)
-          const transitions = await getTransitions(client, input.key)
-          const wantedStatus = typeof input.status === "string" ? input.status.trim().toLowerCase() : ""
-          const wantedID = typeof input.transitionId === "string" ? input.transitionId.trim() : ""
-          const target = wantedID
-            ? transitions.find((transition) => transition.id === wantedID)
-            : wantedStatus
-              ? transitions.find(
-                  (transition) =>
-                    transition.to.name.toLowerCase() === wantedStatus || transition.name.toLowerCase() === wantedStatus,
-                )
-              : undefined
-          if (!target) {
-            throw new Error(
-              `Unknown transition for ${input.key}. Available: ${transitions.map((t) => `${t.id}:${t.name}→${t.to.name}`).join(", ") || "none"}`,
-            )
-          }
-          if (target.hasScreen) {
-            throw new Error(`Transition "${target.name}" on ${input.key} requires form fields in Jira — do it in the UI`)
-          }
-          await doTransition(client, input.key, target.id)
-          await emit({ what: "issues", key: input.key })
-          return { content: `Moved ${input.key} → ${target.to.name} (transition ${target.id}: ${target.name})` }
-        },
-      })
-
-      editor.add({
-        name: "jira_board_issues",
-        description:
-          "List issues on the currently selected Jira board (bounded, first 50 by default) with status, assignee and linked-session count. Optional jql narrows within the board and its column statuses.",
-        input: {
-          type: "object",
-          properties: {
-            jql: { type: "string", description: "Extra JQL filter ANDed with the board view." },
-            limit: { type: "number", description: "Maximum issues to return (1-200, default 50)." },
-          },
-          additionalProperties: false,
-        },
-        execute: async (raw) => {
-          const input = raw as { jql?: string; limit?: number }
-          const client = await requireClient(ctx)
-          const selection = await readSelection(ctx)
-          if (!selection) throw new Error("No Jira board is selected — pick one in the Jiraffic board window")
-          const site = siteIdFromUrl(client.profile.url)
-          const config = await boardColumns(client, selection.boardID, [])
-          const viewConfig = await getBoardViewConfig(client, selection.boardID)
-          const parts = boardJqlParts(selection, config.columns, viewConfig)
-          const extraJql = typeof input.jql === "string" ? normalizeJql(input.jql) : null
-          if (extraJql) parts.push(parts.length > 0 ? `(${extraJql})` : extraJql)
-          const limit = Math.max(1, Math.min(200, Math.floor(Number(input.limit) || 50)))
-          const result = await getBoardIssues(client, selection.boardID, {
-            jql: parts.length > 0 ? parts.join(" AND ") : undefined,
-            maxItems: limit,
-          })
-          const lines: string[] = []
-          for (const issue of result.issues) {
-            const linked = await listSessions(ctx, site, issue.key)
-            lines.push(
-              `- ${issue.key} [${issue.status.name}] ${issue.summary} · ${issue.assignee ?? "unassigned"} · ${linked.length} session${linked.length === 1 ? "" : "s"}`,
-            )
-          }
-          const header = `Board #${selection.boardID}: showing ${result.issues.length}${result.total && result.total > result.issues.length ? ` of ${result.total}` : ""}${result.truncated ? " (truncated — narrow with jql)" : ""}`
-          return { content: [header, ...(lines.length > 0 ? lines : ["- no issues"])].join("\n") }
-        },
-      })
-
       editor.add({
         name: "jira_session_create",
         description:
@@ -501,7 +401,119 @@ const plugin = {
       })
     })
 
-    return () => controller.abort()
+    // MCP proxy: direct MCP for OpenCode hosts (stdio) + loopback Streamable HTTP for LeanCTX.
+    mcpEnv = await buildCurrentMcpEnv()
+    if (ctx.mcp) {
+      const serverPath = fileURLToPath(new URL("./mcp/server.ts", import.meta.url))
+      await ctx.mcp.transform((editor) => {
+        editor.set("jira", {
+          type: "local",
+          command: [bunExecutable(), serverPath, "--stdio"],
+          environment: { ...mcpEnv },
+        })
+      })
+      mcpRegistered = true
+    }
+    const proxyRuntime = createProxyRuntime({
+      getProfile: () => resolveProfile(ctx),
+      metadata: createInProcessMetadata(),
+    })
+    let httpServer: { url: string; close(): Promise<void> } | undefined
+    try {
+      const started = await startMcpHttpServer({
+        runtime: proxyRuntime,
+        host: "127.0.0.1",
+        port: resolveMcpPort(ctx),
+      })
+      httpServer = {
+        url: started.url,
+        async close() {
+          await started.close()
+          await proxyRuntime.close()
+        },
+      }
+    } catch (error) {
+      // Listener unavailable (e.g. port busy): direct MCP still works; LeanCTX endpoint degrades.
+      console.warn(
+        `[jiraffic] MCP HTTP listener unavailable: ${sanitizeError(error)} — ` +
+          `another process owns the port. Set JIRAFFIC_MCP_PORT (or the jira.mcpPort option) to a free port ` +
+          `and update .harr/mcp.json, then run \`harr mcp project trust\` again.`,
+      )
+      await proxyRuntime.close()
+    }
+
+    return async () => {
+      controller.abort()
+      if (httpServer) await httpServer.close().catch(() => undefined)
+      else await proxyRuntime.close().catch(() => undefined)
+    }
+
+    async function buildCurrentMcpEnv(): Promise<Record<string, string>> {
+      const profile = await resolveProfile(ctx)
+      const selection = await readSelection(ctx)
+      return buildMcpEnvironment(profile, selection, ctx.location?.directory)
+    }
+
+    async function refreshMcpEnv(): Promise<void> {
+      mcpEnv = await buildCurrentMcpEnv()
+      if (mcpRegistered && ctx.mcp?.reload) {
+        try {
+          await ctx.mcp.reload()
+        } catch {
+          // A host reload failure must not break the RPC mutation that triggered it.
+        }
+      }
+    }
+
+    async function boardMetadataFor(client: JiraClient, selection: BoardSelection): Promise<BoardMetadata> {
+      const board = await getBoard(client, selection.boardID)
+      let { columns } = await boardColumns(client, selection.boardID, [])
+      if (columns.length === 0) {
+        const fallback = await getBoardIssues(client, selection.boardID, { maxItems: 200 })
+        columns = columnsFromIssues(fallback.issues)
+      }
+      const viewConfig = await getBoardViewConfig(client, selection.boardID)
+      const sprints = board.type === "scrum" ? await getBoardSprints(client, selection.boardID) : []
+      return {
+        board,
+        columns,
+        quickFilters: viewConfig?.quickFilters ?? [],
+        subqueries: viewConfig?.subqueries ?? [],
+        ...(viewConfig?.oldDoneIssuesCutoff ? { oldDoneIssuesCutoff: viewConfig.oldDoneIssuesCutoff } : {}),
+        sprints,
+        selected: selection,
+      }
+    }
+
+    function createInProcessMetadata(): ProxyMetadata {
+      return {
+        selection: () => readSelection(ctx),
+        async counts(keys) {
+          const profile = await resolveProfile(ctx)
+          if (!profile) return {}
+          const site = siteIdFromUrl(profile.url)
+          const counts: Record<string, number> = {}
+          for (const key of keys) counts[key] = (await listSessions(ctx, site, key)).length
+          return counts
+        },
+        async sessions(key) {
+          const profile = await resolveProfile(ctx)
+          if (!profile) return []
+          const site = siteIdFromUrl(profile.url)
+          return (await listSessions(ctx, site, key)).map(sessionLite)
+        },
+        async boardGet() {
+          try {
+            const client = await requireClient(ctx)
+            const selection = await readSelection(ctx)
+            if (!selection) return null
+            return await boardMetadataFor(client, selection)
+          } catch {
+            return null
+          }
+        },
+      }
+    }
 
     async function emit(data: { what: string; key?: string }) {
       await registration.events.emit("changed", data)
@@ -510,6 +522,7 @@ const plugin = {
     async function createLinkedSession(input: {
       issueKey: string
       directory: string
+      title?: string
       agent?: string
       model?: Record<string, unknown>
     }): Promise<{ sessionID: string; title: string }> {
@@ -519,7 +532,7 @@ const plugin = {
       const issue = await getIssue(client, input.issueKey)
       const selection = await readSelection(ctx)
       const jira = { key: issue.key, boardID: selection?.boardID ?? 0, site }
-      const title = `[${issue.key}] ${issue.summary}`.slice(0, 120)
+      const title = linkedSessionTitle(issue, input.title)
       const created = await ctx.session.create({
         title,
         location: { directory: input.directory },
@@ -581,6 +594,78 @@ const plugin = {
 
 export default plugin
 
+/** Session title: explicit override, else the canonical `[KEY] summary` template. */
+export function linkedSessionTitle(issue: { key: string; summary: string }, override?: string): string {
+  const explicit = typeof override === "string" ? override.trim() : ""
+  const title = explicit || `[${issue.key}] ${issue.summary}`
+  return title.slice(0, 120)
+}
+
+function sessionLite(entry: {
+  sessionID: string
+  title?: string
+  directory?: string
+  createdAt?: number
+  archived?: boolean
+}): SessionLite {
+  return {
+    sessionID: entry.sessionID,
+    ...(entry.title ? { title: entry.title } : {}),
+    ...(entry.directory ? { directory: entry.directory } : {}),
+    ...(entry.createdAt !== undefined ? { createdAt: entry.createdAt } : {}),
+    archived: entry.archived === true,
+  }
+}
+
+/** Environment passed to the direct (stdio) MCP child spawned by the OpenCode host. */
+function buildMcpEnvironment(
+  profile: ResolvedProfile | null,
+  selection: BoardSelection | null,
+  directory?: string,
+): Record<string, string> {
+  const env: Record<string, string> = {}
+  if (directory) env.JIRAFFIC_DIRECTORY = directory
+  if (selection) env.JIRAFFIC_DEFAULT_BOARD_ID = String(selection.boardID)
+  if (!profile) return env
+  env.JIRA_URL = profile.url
+  env.JIRA_SSL_VERIFY = profile.sslVerify ? "true" : "false"
+  if (profile.authMode === "pat" && profile.token) {
+    env.JIRA_PERSONAL_TOKEN = profile.token
+  } else if (profile.authMode === "basic") {
+    if (profile.username) env.JIRA_USERNAME = profile.username
+    if (profile.password !== undefined) env.JIRA_PASSWORD = profile.password
+  }
+  if (profile.certPem && profile.keyPem) {
+    env.JIRA_CLIENT_CERT = profile.certPem
+    env.JIRA_CLIENT_KEY = profile.keyPem
+  }
+  return env
+}
+
+function bunExecutable(): string {
+  const override = process.env.JIRAFFIC_BUN?.trim()
+  if (override) return override
+  // In a Bun-compiled host (e.g. the OpenCode binary) process.execPath is the host
+  // executable, not bun; only trust it when it actually is a bun binary.
+  const execPath = process.execPath ?? ""
+  if (/^bun(x)?(\.exe)?$/i.test(basename(execPath))) return execPath
+  for (const candidate of [join(homedir(), ".local", "bin", "bun"), "/usr/local/bin/bun", "/usr/bin/bun"]) {
+    if (existsSync(candidate)) return candidate
+  }
+  return "bun"
+}
+
+function resolveMcpPort(ctx: PluginCtx): number {
+  const option = ctx.options?.jira?.mcpPort
+  if (typeof option === "number" && Number.isInteger(option) && option > 0) return option
+  const raw = process.env.JIRAFFIC_MCP_PORT
+  if (raw) {
+    const parsed = Number(raw)
+    if (Number.isInteger(parsed) && parsed > 0) return parsed
+  }
+  return DEFAULT_MCP_PORT
+}
+
 async function requireProfile(ctx: PluginCtx): Promise<ResolvedProfile> {
   const profile = await resolveProfile(ctx)
   if (!profile) throw new Error("Jira is not configured — call conn.set first")
@@ -627,68 +712,4 @@ function normalizeJql(value: unknown): string | null {
   if (typeof value !== "string") return null
   const jql = value.trim()
   return jql ? jql.slice(0, 1000) : null
-}
-
-/** Done statuses: done-category statuses plus every status of a done column. */
-function doneStatusIDs(columns: { statuses: { id: string; categoryKey?: string }[] }[]): Set<string> {
-  const ids = new Set<string>()
-  for (const column of columns) {
-    const statuses = column.statuses || []
-    const doneCount = statuses.filter((status) => status.categoryKey === "done").length
-    const doneColumn = statuses.length > 0 && doneCount * 2 >= statuses.length
-    for (const status of statuses) {
-      if (status.categoryKey === "done" || doneColumn) ids.add(String(status.id))
-    }
-  }
-  return ids
-}
-
-/**
- * JQL matching what Jira's own board shows: configured column statuses, board subquery,
- * Done-column cutoff (old done issues hidden unless the board set "show all") and active
- * quick filters. Falls back to active columns when the board view config is unavailable.
- */
-function boardJqlParts(
-  selection: BoardSelection,
-  columns: { statuses: { id: string; categoryKey?: string }[] }[],
-  viewConfig: BoardViewConfig | null,
-): string[] {
-  const parts: string[] = []
-  const statuses = columns
-    .flatMap((column) => column.statuses || [])
-    .map((status) => String(status.id))
-    .filter((id) => /^\d+$/.test(id))
-  if (statuses.length > 0) parts.push(`status in (${[...new Set(statuses)].join(",")})`)
-  const doneIDs = [...doneStatusIDs(columns)].filter((id) => /^\d+$/.test(id))
-  if (doneIDs.length > 0) {
-    if (viewConfig?.oldDoneIssuesCutoff) {
-      parts.push(`(status not in (${doneIDs.join(",")}) OR updated >= ${viewConfig.oldDoneIssuesCutoff})`)
-    } else if (!viewConfig) {
-      // Without the Jira view config Done holds thousands of historical issues that
-      // would crowd out active ones under the item cap.
-      parts.push(`status not in (${doneIDs.join(",")})`)
-    }
-  }
-  for (const subquery of viewConfig?.subqueries ?? []) {
-    if (subquery.trim()) parts.push(`(${subquery.trim()})`)
-  }
-  if (viewConfig) {
-    const byID = new Map(viewConfig.quickFilters.map((filter) => [filter.id, filter]))
-    for (const id of selection.quickFilterIDs) {
-      const filter = byID.get(id)
-      if (filter?.query) parts.push(`(${filter.query})`)
-    }
-  }
-  if (selection.sprintID) parts.push(`sprint = ${selection.sprintID}`)
-  if (selection.jql) parts.push(parts.length > 0 ? `(${selection.jql})` : selection.jql)
-  return parts
-}
-
-function boardViewJql(
-  selection: BoardSelection,
-  columns: { statuses: { id: string; categoryKey?: string }[] }[],
-  viewConfig: BoardViewConfig | null,
-): string | undefined {
-  const parts = boardJqlParts(selection, columns, viewConfig)
-  return parts.length > 0 ? parts.join(" AND ") : undefined
 }

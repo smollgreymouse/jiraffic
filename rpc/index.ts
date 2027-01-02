@@ -147,9 +147,20 @@ export const JiraRpc = {
           board: { type: "object" },
           columns: { type: "array" },
           quickFilters: { type: "array" },
+          subqueries: { type: "array" },
+          oldDoneIssuesCutoff: { type: "string" },
           sprints: { type: "array" },
           selected: { type: "object" },
         },
+      },
+    },
+    "board.selection": {
+      description: "Current board selection (board/sprint/jql/quick filters) from plugin storage without contacting Jira.",
+      input: { type: "object", additionalProperties: true },
+      output: {
+        type: "object",
+        additionalProperties: true,
+        properties: { selected: { type: ["object", "null"] } },
       },
     },
     "board.issues": {
@@ -203,6 +214,7 @@ export const JiraRpc = {
         properties: {
           issueKey: { type: "string" },
           directory: { type: "string" },
+          title: { type: "string" },
           agent: { type: "string" },
           model: { type: "object", additionalProperties: true },
         },
@@ -221,6 +233,20 @@ export const JiraRpc = {
         properties: { issueKey: { type: "string" }, sessionID: { type: "string" } },
       },
       output: { type: "object", additionalProperties: true, properties: { ok: { type: "boolean" } } },
+    },
+    "mapping.sessions": {
+      description: "Sessions linked to an issue (metadata only, no Jira request).",
+      input: { type: "object", required: ["key"], properties: { key: { type: "string" } } },
+      output: { type: "object", additionalProperties: true, properties: { sessions: { type: "array" } } },
+    },
+    "mapping.counts": {
+      description: "Linked-session counts for a batch of issue keys (metadata only, no Jira request).",
+      input: {
+        type: "object",
+        required: ["keys"],
+        properties: { keys: { type: "array", items: { type: "string" } } },
+      },
+      output: { type: "object", additionalProperties: true, properties: { counts: { type: "object" } } },
     },
     "session.unlink": {
       description: "Remove the session's Jira link.",

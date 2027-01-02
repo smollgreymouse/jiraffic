@@ -9,16 +9,13 @@ import {
   unwrapPaged,
   type StatusInfo,
 } from "./models.js"
+import type { BoardViewConfig } from "./boardView.js"
 
 const AGILE = "/rest/agile/1.0"
 const API2 = "/rest/api/2"
 const GREENHOPPER = "/rest/greenhopper/1.0"
 
-export type BoardViewConfig = {
-  quickFilters: { id: string; name: string; query: string }[]
-  subqueries: string[]
-  oldDoneIssuesCutoff?: string
-}
+export type { BoardViewConfig }
 
 /**
  * Board view settings owned by Jira Software (not exposed by the public Agile REST API):

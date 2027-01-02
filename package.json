@@ -18,6 +18,7 @@
   "exports": {
     ".": "./src/index.ts",
     "./rpc": "./rpc/index.ts",
+    "./mcp": "./src/mcp/server.ts",
     "./tui": "./tui/index.tsx",
     "./gui-experimental": "./gui/plugin.toml"
   },
